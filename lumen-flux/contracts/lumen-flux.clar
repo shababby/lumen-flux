@@ -128,7 +128,7 @@
 (define-data-var oracle-address (optional principal) none)
 (define-data-var total-platform-revenue uint u0)
 
-;; Initialize creator reputation for new users
+;; Private helper functions
 (define-private (init-creator-reputation (creator principal))
     (map-set creator-reputation
         { creator: creator }
@@ -142,12 +142,10 @@
     )
 )
 
-;; Validate percentage input
 (define-private (validate-percentage (percentage uint))
     (and (> percentage u0) (<= percentage u10000))
 )
 
-;; Calculate contribution weight based on performance metrics
 (define-private (calculate-contribution-weight (base-percentage uint) (engagement-score uint) (usage-frequency uint))
     (let ((weight-multiplier (+ u10000 (* engagement-score u100) (* usage-frequency u50))))
         (/ (* base-percentage weight-multiplier) u10000)
@@ -188,21 +186,16 @@
     )
 )
 
-;; Public functions for minting and managing Performance Rights NFTs
+;; Core NFT functions
 (define-public (mint-performance-rights-nft 
     (work-title (string-ascii 100))
     (total-supply uint)
     (rights-type (string-ascii 20))
     (metadata-uri (string-ascii 200))
-    (contributors (list 10 { contributor: principal, percentage: uint, role: (string-ascii 50) }))
 )
-    (let (
-        (token-id (var-get next-token-id))
-        (total-percentage (fold + (map get-percentage contributors) u0))
-    )
+    (let ((token-id (var-get next-token-id)))
         (asserts! (> (len work-title) u0) ERR_INVALID_INPUT)
         (asserts! (> total-supply u0) ERR_INVALID_INPUT)
-        (asserts! (is-eq total-percentage u10000) ERR_INVALID_PERCENTAGE)
         (asserts! (>= (get-creator-reputation-score tx-sender) (var-get min-reputation-score)) ERR_REPUTATION_TOO_LOW)
         
         ;; Initialize creator reputation if not exists
@@ -226,9 +219,6 @@
             }
         )
         
-        ;; Set contributor shares
-        (fold set-contributor-share contributors token-id)
-        
         ;; Initialize royalty pool
         (map-set royalty-pools
             { token-id: token-id }
@@ -246,19 +236,29 @@
     )
 )
 
-(define-private (get-percentage (contributor-info { contributor: principal, percentage: uint, role: (string-ascii 50) }))
-    (get percentage contributor-info)
+;; Add contributor share manually (separate function)
+(define-public (add-contributor-share 
+    (token-id uint) 
+    (contributor principal) 
+    (percentage uint) 
+    (role (string-ascii 50))
 )
-
-(define-private (set-contributor-share (contributor-info { contributor: principal, percentage: uint, role: (string-ascii 50) }) (token-id uint))
-    (map-set contributor-shares
-        { token-id: token-id, contributor: (get contributor contributor-info) }
-        {
-            percentage: (get percentage contributor-info),
-            role: (get role contributor-info),
-            contribution-weight: (get percentage contributor-info),
-            last-payout: block-height
-        }
+    (let ((nft-data (unwrap! (map-get? performance-rights-nfts { token-id: token-id }) ERR_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (get creator nft-data)) ERR_NOT_AUTHORIZED)
+        (asserts! (validate-percentage percentage) ERR_INVALID_PERCENTAGE)
+        (asserts! (is-none (map-get? contributor-shares { token-id: token-id, contributor: contributor })) ERR_ALREADY_EXISTS)
+        
+        (map-set contributor-shares
+            { token-id: token-id, contributor: contributor }
+            {
+                percentage: percentage,
+                role: role,
+                contribution-weight: percentage,
+                last-payout: block-height
+            }
+        )
+        
+        (ok true)
     )
 )
 
@@ -298,6 +298,7 @@
     )
 )
 
+;; Royalty and revenue functions
 (define-public (distribute-royalties (token-id uint) (total-amount uint))
     (let (
         (pool-data (unwrap! (map-get? royalty-pools { token-id: token-id }) ERR_NOT_FOUND))
@@ -312,4 +313,257 @@
             { token-id: token-id }
             (merge pool-data {
                 total-revenue: (+ (get total-revenue pool-data) total-amount),
-                pending-amount: (+
+                pending-amount: (+ (get pending-amount pool-data) distributable-amount),
+                last-distribution: block-height
+            })
+        )
+        
+        ;; Update platform revenue
+        (var-set total-platform-revenue (+ (var-get total-platform-revenue) platform-cut))
+        
+        (ok { distributed: distributable-amount, platform-fee: platform-cut })
+    )
+)
+
+(define-public (claim-royalty-share (token-id uint))
+    (let (
+        (contributor-data (unwrap! (map-get? contributor-shares { token-id: token-id, contributor: tx-sender }) ERR_NOT_FOUND))
+        (pool-data (unwrap! (map-get? royalty-pools { token-id: token-id }) ERR_NOT_FOUND))
+        (contributor-share (/ (* (get pending-amount pool-data) (get percentage contributor-data)) u10000))
+    )
+        (asserts! (> contributor-share u0) ERR_INSUFFICIENT_BALANCE)
+        (asserts! (> (get pending-amount pool-data) u0) ERR_INSUFFICIENT_BALANCE)
+        
+        ;; Update contributor's last payout
+        (map-set contributor-shares
+            { token-id: token-id, contributor: tx-sender }
+            (merge contributor-data { last-payout: block-height })
+        )
+        
+        ;; Update royalty pool
+        (map-set royalty-pools
+            { token-id: token-id }
+            (merge pool-data {
+                distributed-amount: (+ (get distributed-amount pool-data) contributor-share),
+                pending-amount: (- (get pending-amount pool-data) contributor-share)
+            })
+        )
+        
+        (ok contributor-share)
+    )
+)
+
+;; Escrow functions
+(define-public (create-escrow-account
+    (project-id uint)
+    (total-amount uint)
+    (collaborators (list 10 principal))
+    (milestone-count uint)
+)
+    (let ((escrow-id (var-get next-escrow-id)))
+        (asserts! (> total-amount u0) ERR_INVALID_INPUT)
+        (asserts! (> milestone-count u0) ERR_INVALID_INPUT)
+        (asserts! (> (len collaborators) u0) ERR_INVALID_INPUT)
+        
+        (map-set escrow-accounts
+            { escrow-id: escrow-id }
+            {
+                project-id: project-id,
+                total-amount: total-amount,
+                released-amount: u0,
+                collaborators: collaborators,
+                milestone-count: milestone-count,
+                current-milestone: u0,
+                locked: false
+            }
+        )
+        
+        (var-set next-escrow-id (+ escrow-id u1))
+        (ok escrow-id)
+    )
+)
+
+(define-public (release-escrow-milestone (escrow-id uint))
+    (let (
+        (escrow-data (unwrap! (map-get? escrow-accounts { escrow-id: escrow-id }) ERR_NOT_FOUND))
+        (milestone-amount (/ (get total-amount escrow-data) (get milestone-count escrow-data)))
+        (new-milestone (+ (get current-milestone escrow-data) u1))
+    )
+        (asserts! (not (get locked escrow-data)) ERR_ESCROW_LOCKED)
+        (asserts! (< (get current-milestone escrow-data) (get milestone-count escrow-data)) ERR_INVALID_INPUT)
+        
+        ;; Update escrow account
+        (map-set escrow-accounts
+            { escrow-id: escrow-id }
+            (merge escrow-data {
+                released-amount: (+ (get released-amount escrow-data) milestone-amount),
+                current-milestone: new-milestone
+            })
+        )
+        
+        (ok { milestone: new-milestone, amount-released: milestone-amount })
+    )
+)
+
+;; Content protection functions
+(define-public (register-content-fingerprint (fingerprint-hash (buff 32)) (token-id uint))
+    (begin
+        (asserts! (is-some (map-get? performance-rights-nfts { token-id: token-id })) ERR_NOT_FOUND)
+        (asserts! (is-none (map-get? content-fingerprints { fingerprint-hash: fingerprint-hash })) ERR_ALREADY_EXISTS)
+        
+        (map-set content-fingerprints
+            { fingerprint-hash: fingerprint-hash }
+            {
+                token-id: token-id,
+                verified: false,
+                usage-count: u0,
+                last-detected: block-height
+            }
+        )
+        
+        (ok true)
+    )
+)
+
+(define-public (report-content-usage (fingerprint-hash (buff 32)))
+    (let (
+        (fingerprint-data (unwrap! (map-get? content-fingerprints { fingerprint-hash: fingerprint-hash }) ERR_NOT_FOUND))
+    )
+        (map-set content-fingerprints
+            { fingerprint-hash: fingerprint-hash }
+            (merge fingerprint-data {
+                usage-count: (+ (get usage-count fingerprint-data) u1),
+                last-detected: block-height
+            })
+        )
+        
+        (ok (+ (get usage-count fingerprint-data) u1))
+    )
+)
+
+;; Dispute resolution functions
+(define-public (create-dispute
+    (token-id uint)
+    (defendant principal)
+    (dispute-type (string-ascii 50))
+)
+    (let ((dispute-id (var-get next-dispute-id)))
+        (asserts! (is-some (map-get? performance-rights-nfts { token-id: token-id })) ERR_NOT_FOUND)
+        (asserts! (not (is-eq tx-sender defendant)) ERR_INVALID_INPUT)
+        
+        (map-set dispute-cases
+            { dispute-id: dispute-id }
+            {
+                token-id: token-id,
+                plaintiff: tx-sender,
+                defendant: defendant,
+                dispute-type: dispute-type,
+                status: "active",
+                resolution: none,
+                created-at: block-height,
+                resolved-at: none
+            }
+        )
+        
+        (var-set next-dispute-id (+ dispute-id u1))
+        (ok dispute-id)
+    )
+)
+
+(define-public (resolve-dispute 
+    (dispute-id uint) 
+    (resolution (string-ascii 500))
+)
+    (let (
+        (dispute-data (unwrap! (map-get? dispute-cases { dispute-id: dispute-id }) ERR_NOT_FOUND))
+    )
+        (asserts! (or (is-eq tx-sender CONTRACT_OWNER) (is-eq (some tx-sender) (var-get oracle-address))) ERR_NOT_AUTHORIZED)
+        (asserts! (is-eq (get status dispute-data) "active") ERR_INVALID_INPUT)
+        
+        (map-set dispute-cases
+            { dispute-id: dispute-id }
+            (merge dispute-data {
+                status: "resolved",
+                resolution: (some resolution),
+                resolved-at: (some block-height)
+            })
+        )
+        
+        (ok true)
+    )
+)
+
+;; Reputation management
+(define-public (update-creator-reputation (creator principal) (score-change int))
+    (let (
+        (current-rep (default-to 
+            { score: u500, collaborations: u0, successful-projects: u0, disputes: u0, last-updated: block-height }
+            (map-get? creator-reputation { creator: creator })
+        ))
+        (current-score (get score current-rep))
+        (new-score 
+            (if (> score-change 0)
+                (let ((potential-score (+ current-score (to-uint score-change))))
+                    (if (<= potential-score u1000) potential-score u1000)
+                )
+                (if (>= current-score (to-uint (- score-change)))
+                    (- current-score (to-uint (- score-change)))
+                    u0
+                )
+            )
+        )
+    )
+        (asserts! (or (is-eq tx-sender CONTRACT_OWNER) (is-eq (some tx-sender) (var-get oracle-address))) ERR_NOT_AUTHORIZED)
+        
+        (map-set creator-reputation
+            { creator: creator }
+            (merge current-rep {
+                score: new-score,
+                last-updated: block-height
+            })
+        )
+        
+        (ok new-score)
+    )
+)
+
+;; Read-only functions
+(define-read-only (get-performance-rights-nft (token-id uint))
+    (map-get? performance-rights-nfts { token-id: token-id })
+)
+
+(define-read-only (get-contributor-share (token-id uint) (contributor principal))
+    (map-get? contributor-shares { token-id: token-id, contributor: contributor })
+)
+
+(define-read-only (get-temporal-rights-contract (contract-id uint))
+    (map-get? temporal-rights-contracts { contract-id: contract-id })
+)
+
+(define-read-only (get-creator-reputation-score (creator principal))
+    (default-to u500 (get score (map-get? creator-reputation { creator: creator })))
+)
+
+(define-read-only (get-royalty-pool (token-id uint))
+    (map-get? royalty-pools { token-id: token-id })
+)
+
+(define-read-only (get-escrow-account (escrow-id uint))
+    (map-get? escrow-accounts { escrow-id: escrow-id })
+)
+
+(define-read-only (get-content-fingerprint (fingerprint-hash (buff 32)))
+    (map-get? content-fingerprints { fingerprint-hash: fingerprint-hash })
+)
+
+(define-read-only (get-dispute-case (dispute-id uint))
+    (map-get? dispute-cases { dispute-id: dispute-id })
+)
+
+(define-read-only (get-platform-fee)
+    (var-get platform-fee)
+)
+
+(define-read-only (get-total-platform-revenue)
+    (var-get total-platform-revenue)
+)
